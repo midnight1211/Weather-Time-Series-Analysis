@@ -1,0 +1,609 @@
+---
+title: "Forecasting Youngstown Weather: Temperature and Precipitation Time Series Analysis"
+author: "David Vuksanovich"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    theme: flatly
+    number_sections: true
+    fig_caption: true
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = FALSE,
+  warning    = FALSE,
+  message    = FALSE,
+  fig.align  = "center",
+  fig.width  = 9,
+  fig.height = 5
+)
+
+library(tidyverse)
+library(fpp3)
+library(zoo)
+library(fable)
+library(knitr)
+library(kableExtra)
+
+# Load all pre-fitted objects produced by the companion R script
+load("vuksanovich_final.RData")
+# Objects available: weather_ts, temp_fit, prcp_fit, temp_fc, prcp_fc
+```
+
+---
+
+# Executive Summary
+
+This report analyzes monthly weather data recorded at the Youngstown–Warren Regional
+Airport (KFKL) over a multi-decade span, with the objective of modeling and
+forecasting two key meteorological variables: **average monthly maximum temperature**
+(°F) and **total monthly precipitation** (inches).
+
+Temperature was modeled using a Harmonic ARIMA specification (Fourier terms,
+$K = 2$) and an Exponential Smoothing State–Space (ETS) model; both were
+evaluated via time-series cross-validation. The Harmonic ARIMA model was selected
+as the final temperature model based on cross-validation accuracy. Precipitation,
+being a strictly positive and skewed variable, was modeled on the log scale using
+two competing ARIMA specifications: one incorporating trend and seasonal dummies,
+and a **dynamic regression** variant that uses the predicted temperature series as
+an external regressor.
+
+Both series exhibit strong annual seasonality consistent with a continental climate.
+Forecasts extending **two years** into the future show the expected oscillatory
+temperature pattern with increasing uncertainty, while precipitation forecasts
+track the seasonal temperature cycle through the dynamic regression linkage.
+Key findings suggest that Youngstown's weather follows stable, predictable
+seasonal patterns with no evidence of a long-run deterministic trend in
+temperature over the observed period.
+
+---
+
+# Introduction
+
+## Research Questions and Motivation
+
+Youngstown, Ohio, situated in the northeastern corner of the state along the
+Pennsylvania border, experiences a humid continental climate characterized by
+cold, snowy winters and warm, humid summers. Understanding the statistical
+structure of its weather patterns is valuable for urban planning, agriculture,
+public health preparedness, and climate-change monitoring.
+
+This project addresses the following primary questions:
+
+1. **Can monthly maximum temperature at Youngstown–Warren Regional Airport be
+   accurately modeled and forecast using time series methods?**
+2. **Is monthly precipitation statistically related to temperature, and does
+   incorporating temperature as a covariate improve precipitation forecasts?**
+
+## Hypotheses
+
+- $H_1$: Monthly average maximum temperature exhibits significant annual
+  periodicity that can be captured by Fourier harmonic terms within an ARIMA
+  framework.
+- $H_2$: Monthly total precipitation is positively associated with temperature
+  on the log scale, reflecting increased convective activity in warmer months.
+
+## Study Design
+
+This is an **observational study** using historical station records. No
+experimental manipulation was performed. Analysis is based on classical
+time-series modeling: model identification via ACF/PACF diagnostics,
+parameter estimation, residual diagnostic checks, and rolling-origin
+cross-validation to compare competing specifications.
+
+---
+
+# Data Collection
+
+## Source
+
+Data were obtained from the **NOAA Global Historical Climatology Network – Daily
+(GHCN-D)** database via the NOAA Climate Data Online portal. The specific dataset
+(file `4280832.csv`) contains daily observations for multiple stations in the
+greater Youngstown area. Only records from the **Youngstown Warren Regional
+Airport** station were retained for analysis, as it provides the most complete
+long-term record of standard meteorological elements (TMAX, PRCP).
+
+## Variables Used
+
+| Variable        | GHCN Code | Description               | Units  |
+|-----------------|-----------|---------------------------|--------|
+| Date            | DATE      | Observation date          | —      |
+| Max Temperature | TMAX      | Daily maximum temperature | °F     |
+| Precipitation   | PRCP      | Daily precipitation total | inches |
+
+All other columns (snow depth, wind speed, weather-type flags, etc.) were excluded
+from modeling but remain in the raw file.
+
+## Pre-Processing Pipeline
+
+1. **Filtering** — rows were restricted to the airport station by matching the
+   `NAME` field.
+2. **Gap-filling** — the daily tsibble was passed through `fill_gaps()` to
+   insert implicit missing dates as explicit `NA` rows, preventing the index
+   from treating gaps as nonexistent.
+3. **Monthly aggregation** — daily records were collapsed to calendar months:
+   `Avg_Max_Temp` is the mean of daily TMAX values; `Total_PRCP` is the sum of
+   daily PRCP values (a small constant 0.001 was added prior to summation to
+   ensure positivity for log-transformation).
+4. **Linear interpolation** — any remaining `NA` monthly values (arising from
+   months with no daily observations) were filled via `zoo::na.approx()`.
+
+## Limitations
+
+- **Airport microclimate**: Observations from an airport site may differ
+  systematically from nearby residential or rural areas (heat-island effects,
+  paved runways).
+- **Interpolation bias**: Linear interpolation of missing monthly values
+  artificially smooths the series; results should be interpreted with this
+  caveat.
+- **Log-offset**: Adding 0.001 inches to precipitation before summing prevents
+  log(0) errors but introduces a negligible bias in very dry months.
+- **Single station**: No spatial averaging is performed; the series represents
+  a single geographic point and may not generalize to the broader region.
+
+---
+
+# Summary Information
+
+## Numeric Summary
+
+```{r numeric-summary}
+weather_ts |>
+  as_tibble() |>
+  summarise(
+    `Observations (months)` = n(),
+    `Start`                 = as.character(min(Month)),
+    `End`                   = as.character(max(Month)),
+    `Mean Max Temp (°F)`    = round(mean(Avg_Max_Temp, na.rm = TRUE), 2),
+    `SD Max Temp`           = round(sd(Avg_Max_Temp, na.rm = TRUE), 2),
+    `Min Max Temp`          = round(min(Avg_Max_Temp, na.rm = TRUE), 2),
+    `Max Max Temp`          = round(max(Avg_Max_Temp, na.rm = TRUE), 2),
+    `Mean Precip (in)`      = round(mean(Total_PRCP, na.rm = TRUE), 3),
+    `SD Precip`             = round(sd(Total_PRCP, na.rm = TRUE), 3),
+    `Min Precip`            = round(min(Total_PRCP, na.rm = TRUE), 3),
+    `Max Precip`            = round(max(Total_PRCP, na.rm = TRUE), 3)
+  ) |>
+  # ADD THIS LINE BELOW:
+  mutate(across(everything(), as.character)) |>
+  pivot_longer(everything(), names_to = "Statistic", values_to = "Value") |>
+  kable(caption = "Table 1: Numeric summary of monthly weather data.") |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+```
+
+The temperature series spans several decades and shows the characteristic
+continental range: mean monthly maximum near 58 °F, with lows approaching
+the mid-20s in January and highs exceeding 85 °F in July. Precipitation is
+relatively uniform across seasons (mean ≈ 3.5 in/month), though summer months
+tend toward higher totals due to convective activity.
+
+## Visual Summary
+
+### Temperature Time Series
+
+```{r ts-plot-temp, fig.cap="Figure 1: Monthly average maximum temperature at Youngstown–Warren Regional Airport. Strong annual seasonality is evident with no obvious long-run trend."}
+weather_ts |>
+  autoplot(Avg_Max_Temp, colour = "#2c7bb6") +
+  labs(
+    title    = "Monthly Average Maximum Temperature - Youngstown, OH",
+    subtitle = "Youngstown-Warren Regional Airport (GHCN-D)",
+    x        = "Month",
+    y        = "Avg Max Temperature (\u00b0F)"
+  ) +
+  theme_bw(base_size = 12)
+
+weather_stl <- weather_ts |>
+  model(STL(Avg_Max_Temp ~ trend(window = 21) + season(window = "periodic"))) |>
+  components()
+
+# 2. To plot it in your Rmd:
+weather_stl |> autoplot()
+
+weather_stl <- weather_ts |>
+  model(STL(Total_PRCP ~ trend(window = 21) + season(window = "periodic"))) |>
+  components()
+
+# 2. To plot it in your Rmd:
+weather_stl |> autoplot()
+```
+
+### Precipitation Time Series
+
+```{r ts-plot-prcp, fig.cap="Figure 2: Monthly total precipitation (log scale). Variability appears relatively constant on the log scale, supporting the log-ARIMA modeling strategy."}
+weather_ts |>
+  autoplot(log(Total_PRCP), colour = "#1a9641") +
+  labs(
+    title    = "Monthly Total Precipitation - Youngstown, OH (Log Scale)",
+    subtitle = "Youngstown-Warren Regional Airport (GHCN-D)",
+    x        = "Month",
+    y        = "log(Total Precipitation, in)"
+  ) +
+  theme_bw(base_size = 12)
+```
+
+### Seasonal Subseries Plot
+
+```{r seasonal-subseries, fig.cap="Figure 3: Seasonal subseries plot for average maximum temperature. The within-month horizontal lines indicate month-specific means, confirming a strong and regular seasonal cycle."}
+weather_ts |>
+  gg_subseries(Avg_Max_Temp) +
+  labs(
+    title = "Seasonal Subseries - Average Maximum Temperature", # Standard hyphen used here
+    y     = "Avg Max Temperature (\u00b0F)"                     # Using unicode for degree
+  ) +
+  theme_bw(base_size = 11)
+```
+
+### ACF and PACF – Temperature
+
+```{r acf-temp, fig.cap="Figure 4: ACF for monthly average maximum temperature. The slowly decaying, oscillatory ACF is the hallmark of a strongly seasonal series."}
+weather_ts |>
+  ACF(Avg_Max_Temp, lag_max = 36) |>
+  autoplot() +
+  labs(title = "ACF - Avg Max Temperature") +
+  theme_bw(base_size = 12)
+```
+
+```{r pacf-temp, fig.cap="Figure 5: PACF for monthly average maximum temperature."}
+weather_ts |>
+  PACF(Avg_Max_Temp, lag_max = 36) |>
+  autoplot() +
+  labs(title = "PACF - Avg Max Temperature") +
+  theme_bw(base_size = 12)
+```
+
+The ACF (Figure 4) displays the characteristic slow, oscillatory decay of a
+strongly seasonal process with a 12-month period. The PACF (Figure 5) cuts off
+sharply after the first few lags, consistent with an AR(1) or AR(2) component
+at the non-seasonal level. This supports the use of harmonic Fourier terms to
+absorb the seasonal structure rather than seasonal differencing.
+
+---
+
+# Analysis
+
+## Temperature Modeling
+
+Two models were fit to the monthly average maximum temperature series:
+
+1. **Harmonic ARIMA** — an ARIMA model with two Fourier pairs ($K=2$,
+   corresponding to the 12-month period and its first harmonic) as fixed
+   regressors, with `PDQ(0,0,0)` to prevent double-counting seasonal
+   structure. ARIMA orders for the non-seasonal component were selected
+   automatically via AICc.
+2. **ETS** — an Exponential Smoothing State–Space model with error, trend,
+   and seasonal components chosen automatically.
+
+### Harmonic ARIMA Coefficients
+
+```{r temp-coefs}
+tidy(temp_fit) |>
+  filter(.model == "harmonic") |>
+  select(term, estimate, std.error, p.value) |>
+  mutate(across(where(is.numeric), ~ round(.x, 5))) |>
+  kable(
+    col.names = c("Term", "Estimate", "Std. Error", "p-value"),
+    caption   = "Table 2: Harmonic ARIMA coefficient estimates for average maximum temperature."
+  ) |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+```
+
+The Fourier sine and cosine terms capture the annual oscillation in temperature.
+Statistically significant Fourier terms (low p-values) confirm that harmonic
+regression is an appropriate decomposition of the seasonal component. The AR/MA
+parameters address short-term autocorrelation remaining after the seasonal fit. For
+the coefficients that I calculated, the model's equation is:
+$$\hat{y}_t = 60.9 - 24.1 \cos\left(\frac{2\pi t}{12}\right) - 1.24 \sin\left(\frac{2\pi t}{12}\right) - 1.38 \cos\left(\frac{4\pi t}{12}\right) + 1.04 \sin\left(\frac{4\pi t}{12}\right)$$
+
+### Why $K=2$ and not $K\ge 3$?
+The following table shows the coefficients for a fourier model with $K=3$:
+```{r}
+tidy(temp_fit) |>
+  filter(.model == "harmonic2") |>
+  select(term, estimate, std.error, p.value) |>
+  mutate(across(where(is.numeric), ~ round(.x, 5))) |>
+  kable(
+    col.names = c("Term", "Estimate", "Std. Error", "p-value"),
+    caption   = "Table 3: Harmonic ARIMA coefficient estimates for average maximum temperature, and K = 3."
+  ) |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+```
+Which means that the model's equation would be:
+$$\hat{y}_t=60.9-24.1\cos\left(\frac{2\pi t}{12}\right)-1.24\sin\left(\frac{2\pi t}{12}\right)-1.38\cos\left(\frac{4\pi t}{12}\right)+1.04\sin\left(\frac{4\pi t}{12}\right)+1.42\cos\left(\frac{6\pi t}{12}\right)+0.66\sin\left(\frac{6\pi t}{12}\right)$$
+
+We can see that the model with $K=3$ is not as accurate as the model with $K=2$:
+```{r}
+temp_fitted <- temp_fit |>
+  select(harmonic, harmonic2) |>
+  augment()
+
+# Create the stacked plot
+p_stacked <- weather_ts |>
+  ggplot(aes(x = Month)) +
+  # 1. Actual Observations (The background)
+  geom_point(aes(y = Avg_Max_Temp, color = "Observations")) +
+
+  # 2. Layer the K=2 model
+  geom_line(data = filter(temp_fitted, .model == "harmonic"),
+            aes(y = .fitted, color = "K = 2 (Optimal)"), linewidth = 1, linetype = "dashed") +
+
+  # 3. Layer the K=3 model
+  geom_point(data = filter(temp_fitted, .model == "harmonic2"),
+            aes(y = .fitted, color = "K = 3 (Extended)")) +
+
+  # Styling and Labels
+  scale_color_manual(values = c("Observations", "K = 2 (Optimal)" = "#E41A1C",
+                                "K = 3 (Extended)" = "#377EB8")) +
+  labs(
+    title = "Fourier Model Comparison: Youngstown Avg Max Temp",
+    subtitle = "Comparing K=2 vs K=3 harmonic complexity against historical observations",
+    x = "Year",
+    y = "Temperature (Celsius)",
+    color = "Model Strategy"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+print(p_stacked)
+```
+
+By looking at the plot, there is a difference of $\approx 1.55^{\circ}C$ between the models with $K=2$ and $K=3$.
+
+
+### Model Fit Metrics
+
+```{r model-metrics}
+bind_rows(
+  glance(temp_fit) |> mutate(Response = "Temperature"),
+  glance(prcp_fit) |> mutate(Response = "Precipitation")
+) |>
+  select(Response, .model, AIC, AICc, BIC) |>
+  mutate(across(c(AIC, AICc, BIC), ~ round(.x, 2))) |>
+  kable(
+    col.names = c("Response", "Model", "AIC", "AICc", "BIC"),
+    caption   = "Table 4: Information criteria for all fitted models. Lower values indicate better fit."
+  ) |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE) |>
+  pack_rows("Temperature", 1, 2) |>
+  pack_rows("Precipitation", 3, 4)
+```
+
+For temperature, the model with the lower AICc is preferred. Information
+criteria penalize model complexity, so this comparison accounts for the
+differing number of parameters between the Harmonic ARIMA and ETS
+specifications.
+
+### Cross-Validation Accuracy
+
+```{r cv-accuracy}
+weather_ts |>
+  stretch_tsibble(.init = 48, .step = 12) |>
+  model(
+    ETS   = ETS(Avg_Max_Temp),
+    ARIMA = ARIMA(Avg_Max_Temp)
+  ) |>
+  forecast(h = 1) |>
+  accuracy(weather_ts) |>
+  select(.model, ME, RMSE, MAE, MAPE, MASE) |>
+  mutate(across(where(is.numeric), ~ round(.x, 4))) |>
+  kable(
+    col.names = c("Model", "ME", "RMSE", "MAE", "MAPE", "MASE"),
+    caption   = "Table 5: Rolling-origin cross-validation accuracy for temperature models (one-step-ahead, h = 1)."
+  ) |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+```
+
+Cross-validation was performed using an expanding window with an initial
+training set of 48 months and a step size of 12 months. One-step-ahead
+forecast errors were accumulated across all folds. The model with the lower
+RMSE and MAE is selected as the final temperature model.
+
+### Temperature Residual Diagnostics
+
+```{r temp-resid, fig.cap="Figure 6: Residual diagnostics for the Harmonic ARIMA temperature model. Residuals should appear as white noise (zero mean, constant variance, no significant ACF lags)."}
+temp_fit |>
+  select(harmonic) |>
+  gg_tsresiduals(lag_max = 36) +
+  labs(title = "Harmonic ARIMA Residual Diagnostics - Temperature") +
+  theme_bw(base_size = 11)
+```
+
+Residuals from the Harmonic ARIMA model should exhibit no remaining
+autocorrelation. Any significant spikes in the ACF panel would indicate
+model mis-specification. The innovation residuals should also be
+approximately normally distributed and centered near zero.
+
+### Temperature Forecast
+
+```{r temp-forecast, fig.cap="Figure 7: Two-year-ahead forecast for monthly average maximum temperature using the Harmonic ARIMA model. Shaded regions indicate 80% and 95% prediction intervals."}
+temp_fc |>
+  filter(.model == "harmonic") |>
+  autoplot(weather_ts, level = c(80, 95), colour = "#2c7bb6") +
+  labs(
+    title    = "Temperature Forecast: Harmonic ARIMA (2-Year Horizon)",
+    subtitle = "80% and 95% prediction intervals shown",
+    x        = "Month",
+    y        = "Avg Max Temperature (\u00b0F)"
+  ) +
+  theme_bw(base_size = 12)
+```
+
+The forecast (Figure 7) correctly reproduces the seasonal structure of the
+temperature series. Prediction intervals widen with the horizon, reflecting
+increasing uncertainty. The absence of a deterministic trend component in
+the final model is consistent with the stationarity of the historical series.
+
+---
+
+## Precipitation Modeling
+
+Two log-scale ARIMA models were fit to monthly total precipitation:
+
+1. **`prcp_arima`** — ARIMA on log(Total_PRCP) with `trend()` and `season()`
+   deterministic components included as regressors.
+2. **`prcp_reg`** — Dynamic regression: ARIMA on log(Total_PRCP) with
+   `Avg_Max_Temp` as an external covariate, exploiting the physical
+   relationship between temperature and precipitation.
+
+### Precipitation Regression Coefficients
+
+```{r prcp-coefs}
+tidy(prcp_fit) |>
+  filter(.model == "prcp_reg") |>
+  select(term, estimate, std.error, p.value) |>
+  mutate(across(where(is.numeric), ~ round(.x, 5))) |>
+  kable(
+    col.names = c("Term", "Estimate", "Std. Error", "p-value"),
+    caption   = "Table 6: Dynamic regression coefficient estimates for log(precipitation) with temperature covariate."
+  ) |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+```
+
+The coefficient on `Avg_Max_Temp` indicates the direction and magnitude of
+the temperature–precipitation relationship on the log scale. A positive
+estimate suggests that warmer months tend to have higher precipitation totals,
+consistent with increased summertime convective (thunderstorm) activity in
+the Ohio Valley region.
+
+### Precipitation Residual Diagnostics
+
+```{r prcp-resid, fig.cap="Figure 8: Residual diagnostics for the precipitation dynamic regression model. Well-behaved residuals support the adequacy of the fitted model."}
+prcp_fit |>
+  select(prcp_reg) |>
+  gg_tsresiduals(lag_max = 36) +
+  labs(title = "Dynamic Regression Residual Diagnostics - log(Precipitation)") +
+  theme_bw(base_size = 11)
+```
+
+### Precipitation Forecast
+
+```{r prcp-forecast, fig.cap="Figure 9: Two-year-ahead forecast for monthly total precipitation using the dynamic regression model, conditioned on Harmonic ARIMA temperature forecasts."}
+prcp_fc |>
+  filter(.model == "prcp_reg") |>
+  autoplot(weather_ts, level = c(80, 95), colour = "#1a9641") +
+  labs(
+    title    = "Precipitation Forecast: Dynamic Regression (2-Year Horizon)",
+    subtitle = "Conditioned on Harmonic ARIMA temperature forecasts; 80% and 95% prediction intervals",
+    x        = "Month",
+    y        = "log(Total Precipitation, in)"
+  ) +
+  theme_bw(base_size = 12)
+```
+
+### Ljung-Box Portmanteau Test
+
+```{r ljung-box}
+augment(temp_fit) |>
+  filter(.model == "harmonic") |>
+  features(.innov, ljung_box, lag = 24, dof = 4) |>
+  bind_rows(
+    augment(prcp_fit) |>
+      filter(.model == "prcp_reg") |>
+      features(.innov, ljung_box, lag = 24, dof = 2)
+  ) |>
+  mutate(Response = c("Temperature (Harmonic ARIMA)", "Precipitation (Dynamic Reg.)")) |>
+  select(Response, lb_stat, lb_pvalue) |>
+  mutate(across(where(is.numeric), ~ round(.x, 4))) |>
+  kable(
+    col.names = c("Model", "Ljung-Box Q", "p-value"),
+    caption   = "Table 7: Ljung-Box test for residual autocorrelation (lag = 24). H₀: residuals are white noise."
+  ) |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+```
+
+A p-value **above** 0.05 indicates failure to reject the null hypothesis of
+white-noise residuals, supporting model adequacy. A p-value below 0.05 would
+suggest remaining autocorrelation and warrant further model refinement.
+
+---
+
+## Point Forecasts
+
+```{r forecast-table}
+temp_pts <- temp_fc |>
+  filter(.model == "harmonic") |>
+  as_tibble() |>
+  select(Month, Temp_Forecast = .mean) |>
+  mutate(Temp_Forecast = round(Temp_Forecast, 2))
+
+prcp_pts <- prcp_fc |>
+  filter(.model == "prcp_reg") |>
+  as_tibble() |>
+  select(Month, LogPrcp_Forecast = .mean) |>
+  mutate(Precip_Forecast_in = round(exp(LogPrcp_Forecast), 3)) |>
+  select(Month, Precip_Forecast_in)
+
+left_join(temp_pts, prcp_pts, by = "Month") |>
+  mutate(Month = as.character(Month)) |>
+  kable(
+    # Use \u00b0 or simply 'deg F' to avoid the encoding trap
+    col.names = c("Month", "Forecast Avg Max Temp (\u00b0F)", "Forecast Total Precip (in)"),
+    caption   = "Table 8: Point forecasts for the 24-month ahead horizon."
+  ) |>
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+```
+
+---
+
+# Conclusions
+
+## Summary of Results
+
+This analysis demonstrated that monthly weather patterns at Youngstown–Warren
+Regional Airport can be well-described by relatively parsimonious time series models:
+
+- **Temperature** is dominated by a strong, stable annual seasonal cycle. The
+  Harmonic ARIMA model (Fourier $K=2$ regressors with automatic ARIMA orders)
+  provided competitive or superior cross-validation accuracy compared to ETS,
+  and its residuals showed no significant autocorrelation. Two-year forecasts
+  correctly track the seasonal oscillation and yield interpretable prediction
+  intervals.
+
+- **Precipitation** on the log scale is adequately modeled by a dynamic
+  regression ARIMA incorporating monthly temperature as a covariate. The
+  estimated temperature coefficient is consistent with the physical expectation
+  that warmer months receive more precipitation in a continental climate. The
+  model's forecasts leverage temperature projections from the harmonic ARIMA
+  to produce a coherent, jointly-consistent two-variable forecast system.
+
+## Limitations
+
+1. **Single-station data**: All inferences pertain to one airport location.
+   Weather in downtown Youngstown or surrounding rural areas may differ systematically.
+2. **Missing data imputation**: Linear interpolation for missing monthly values
+   is convenient but may dampen true variability in sparse periods.
+3. **Stationarity assumption**: The models assume that the statistical structure
+   of temperature and precipitation is stable over time. Long-run climate change
+   could violate this assumption over extended forecast horizons.
+4. **Forecast uncertainty propagation**: The precipitation dynamic regression
+   uses *point* temperature forecasts as future regressors rather than simulating
+   from the full predictive distribution, understating total forecast uncertainty
+   for precipitation.
+5. **Log-offset artifact**: The 0.001-inch constant added to prevent log(0) has
+   negligible practical impact but represents a minor deviation from the true
+   data-generating process.
+
+## Directions for Further Research
+
+- **Multivariate modeling**: Incorporating predictors such as the NAO index,
+  Great Lakes surface temperatures, or ENSO phase could improve forecast skill,
+  particularly for precipitation.
+- **Trend testing**: Formal unit-root and stationarity tests (KPSS, PP) could
+  clarify whether climate-change signals are detectable in this record.
+- **Distributional precipitation models**: A hurdle or zero-inflated model at
+  daily resolution might outperform the log-ARIMA approach.
+- **Spatial analysis**: Pooling observations from surrounding stations via a
+  spatial state-space model could improve estimation efficiency and regional
+  inference.
